@@ -1,0 +1,227 @@
+#!/usr/bin/env python
+"""
+Training script for CLBP Dance Therapy AI System
+Author: [Your Name]
+Date: [Date]
+"""
+
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from torch.utils.data import DataLoader
+import numpy as np
+import wandb  # For experiment tracking
+from models import TPEM, SiTrEx, TransformerCVAE
+from datasets import KIMOREDataset, CLBPLocalDataset
+from utils import EarlyStopping, save_checkpoint
+
+def train_pose_estimation(config):
+    """Train TPEM model for 3D pose estimation"""
+    print("=== Training Pose Estimation Model ===")
+    
+    # Initialize model
+    model = TPEM(
+        num_layers=config.tpem_layers,
+        hidden_dim=config.tpem_hidden,
+        num_heads=config.tpem_heads
+    ).to(config.device)
+    
+    # Loss functions
+    pose_loss = nn.MSELoss()
+    limb_loss = LimbLengthLoss()
+    smooth_loss = TemporalSmoothnessLoss()
+    clbp_loss = CLBPSafetyLoss()
+    
+    # Optimizer
+    optimizer = optim.AdamW(model.parameters(), lr=config.lr)
+    scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=config.epochs)
+    
+    # Data loading
+    train_dataset = KIMOREDataset(split='train')
+    train_loader = DataLoader(train_dataset, batch_size=32, shuffle=True)
+    
+    # Training loop
+    for epoch in range(config.epochs):
+        model.train()
+        total_loss = 0
+        
+        for batch_idx, (rgb_frames, pose_3d_gt) in enumerate(train_loader):
+            rgb_frames = rgb_frames.to(config.device)
+            pose_3d_gt = pose_3d_gt.to(config.device)
+            
+            # Forward pass
+            pose_3d_pred = model(rgb_frames)
+            
+            # Calculate losses
+            loss_coord = pose_loss(pose_3d_pred, pose_3d_gt)
+            loss_limb = limb_loss(pose_3d_pred, pose_3d_gt)
+            loss_smooth = smooth_loss(pose_3d_pred)
+            loss_clbp = clbp_loss(pose_3d_pred)
+            
+            # Combined loss
+            loss = (config.alpha * loss_coord + 
+                    config.beta * loss_limb + 
+                    config.gamma * loss_smooth + 
+                    config.lambda_clbp * loss_clbp)
+            
+            # Backward pass
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+            
+            total_loss += loss.item()
+            
+            # Logging
+            if batch_idx % 50 == 0:
+                print(f"Epoch {epoch}, Batch {batch_idx}: Loss = {loss.item():.4f}")
+                wandb.log({
+                    "train_loss": loss.item(),
+                    "loss_coord": loss_coord.item(),
+                    "loss_clbp": loss_clbp.item()
+                })
+        
+        # Validation
+        if epoch % 5 == 0:
+            val_loss = validate_pose_estimation(model, config)
+            wandb.log({"val_loss": val_loss})
+            
+            # Save checkpoint
+            save_checkpoint(model, optimizer, epoch, f"tpem_epoch_{epoch}.pth")
+        
+        scheduler.step()
+    
+    print("Pose estimation training completed!")
+
+def train_action_evaluation(config):
+    """Train SiTrEx model for action quality assessment"""
+    print("=== Training Action Evaluation Model ===")
+    
+    model = SiTrEx(
+        num_layers=config.sitrex_layers,
+        hidden_dim=config.sitrex_hidden,
+        num_heads=config.sitrex_heads
+    ).to(config.device)
+    
+    # Multi-task loss
+    criterion_global = nn.BCELoss()
+    criterion_local = nn.MSELoss()
+    
+    optimizer = optim.AdamW(model.parameters(), lr=config.lr)
+    
+    # Load paired data (reference + patient executions)
+    dataset = PairedExerciseDataset()
+    train_loader = DataLoader(dataset, batch_size=16, shuffle=True)
+    
+    for epoch in range(config.epochs):
+        model.train()
+        
+        for ref_pose, pat_pose, global_score_gt, local_scores_gt in train_loader:
+            ref_pose = ref_pose.to(config.device)
+            pat_pose = pat_pose.to(config.device)
+            
+            # Forward
+            outputs = model(ref_pose, pat_pose)
+            global_pred = outputs['global_score']
+            local_pred = outputs['local_scores']
+            
+            # Loss calculation
+            loss_global = criterion_global(global_pred, global_score_gt)
+            loss_local = criterion_local(local_pred, local_scores_gt)
+            loss_total = loss_global + config.mu * loss_local.sum()
+            
+            # Add regularization if needed
+            if hasattr(model, 'regularization_loss'):
+                loss_total += config.eta * model.regularization_loss()
+            
+            # Optimize
+            optimizer.zero_grad()
+            loss_total.backward()
+            optimizer.step()
+        
+        # Validation and checkpointing
+        if epoch % 5 == 0:
+            validate_action_eval(model, config)
+            save_checkpoint(model, optimizer, epoch, f"sitrex_epoch_{epoch}.pth")
+
+def train_generative_model(config):
+    """Train Transformer-CVAE for motion generation"""
+    print("=== Training Generative Model ===")
+    
+    model = TransformerCVAE(
+        encoder_layers=config.vae_enc_layers,
+        decoder_layers=config.vae_dec_layers,
+        latent_dim=config.latent_dim
+    ).to(config.device)
+    
+    # VAE loss: Reconstruction + KL divergence
+    def vae_loss(recon_x, x, mu, logvar):
+        recon_loss = nn.MSELoss()(recon_x, x)
+        kl_loss = -0.5 * torch.sum(1 + logvar - mu.pow(2) - logvar.exp())
+        return recon_loss + config.beta_kl * kl_loss
+    
+    optimizer = optim.AdamW(model.parameters(), lr=config.lr)
+    
+    # Dataset with conditions (gait subtypes)
+    dataset = MotionConditionDataset()
+    train_loader = DataLoader(dataset, batch_size=32, shuffle=True)
+    
+    for epoch in range(config.epochs):
+        model.train()
+        
+        for motion_seq, condition in train_loader:
+            motion_seq = motion_seq.to(config.device)
+            condition = condition.to(config.device)
+            
+            # Forward pass
+            recon_seq, mu, logvar = model(motion_seq, condition, generate_mode=False)
+            
+            # Calculate loss
+            loss = vae_loss(recon_seq, motion_seq, mu, logvar)
+            
+            # Backward pass
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+        
+        # Generate samples for visualization
+        if epoch % 10 == 0:
+            generate_samples(model, config, epoch)
+            save_checkpoint(model, optimizer, epoch, f"cvae_epoch_{epoch}.pth")
+
+def main():
+    """Main training pipeline"""
+    # Configuration
+    config = {
+        'device': 'cuda' if torch.cuda.is_available() else 'cpu',
+        'epochs': 300,
+        'lr': 1e-4,
+        'batch_size': 32,
+        # TPEM parameters
+        'tpem_layers': 12,
+        'tpem_hidden': 512,
+        'tpem_heads': 8,
+        # SiTrEx parameters
+        'sitrex_layers': 6,
+        'sitrex_hidden': 384,
+        'sitrex_heads': 12,
+        # CVAE parameters
+        'vae_enc_layers': 8,
+        'vae_dec_layers': 10,
+        'latent_dim': 256,
+        # Loss weights
+        'alpha': 1.0, 'beta': 0.1, 'gamma': 0.05, 'lambda_clbp': 0.2,
+        'mu': 0.1, 'eta': 0.01, 'beta_kl': 0.001
+    }
+    
+    # Initialize experiment tracking
+    wandb.init(project="clbp-dance-therapy", config=config)
+    
+    # Train models sequentially
+    train_pose_estimation(config)
+    train_action_evaluation(config) 
+    train_generative_model(config)
+    
+    print("=== All models trained successfully! ===")
+
+if __name__ == "__main__":
+    main()

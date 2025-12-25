@@ -1,0 +1,157 @@
+# ============================================
+# 1. TPEM (Transformer-based Pose Estimation Model)
+# ============================================
+
+class TPEM(nn.Module):
+    def __init__(self, num_layers=12, hidden_dim=512, num_heads=8, num_joints=17):
+        super().__init__()
+        # Patch embedding for RGB images
+        self.patch_embed = PatchEmbed(img_size=224, patch_size=16, in_chans=3, embed_dim=hidden_dim)
+        
+        # Transformer encoder (ViT backbone)
+        self.encoder = TransformerEncoder(num_layers=num_layers, hidden_dim=hidden_dim, num_heads=num_heads)
+        
+        # Decoder: 2D heatmap regression + 3D lifting
+        self.decoder = PoseDecoder(hidden_dim=hidden_dim, num_joints=num_joints)
+        
+        # CLBP-specific constraint module
+        self.clbp_constraint = CLBPConstraint()
+    
+    def forward(self, x_rgb):
+        # x_rgb: (B, T, 3, H, W)
+        batch_size, seq_len = x_rgb.shape[:2]
+        
+        # Process each frame
+        patch_embeddings = []
+        for t in range(seq_len):
+            # Extract patches and add positional encoding
+            patches = self.patch_embed(x_rgb[:, t])  # (B, N, D)
+            patches = patches + self.positional_encoding  # Add positional encoding
+            patch_embeddings.append(patches)
+        
+        # Stack temporal sequence
+        patches_seq = torch.stack(patch_embeddings, dim=1)  # (B, T, N, D)
+        
+        # Flatten for transformer
+        B, T, N, D = patches_seq.shape
+        patches_seq = patches_seq.view(B, T*N, D)
+        
+        # Transformer encoding
+        encoded_features = self.encoder(patches_seq)  # (B, T*N, D)
+        
+        # Reshape back to temporal dimension
+        encoded_features = encoded_features.view(B, T, N, D)
+        
+        # Decode to 3D poses
+        pose_2d, pose_3d = self.decoder(encoded_features)
+        
+        # Apply CLBP safety constraints
+        safe_pose_3d = self.clbp_constraint(pose_3d)
+        
+        return safe_pose_3d
+
+# ============================================
+# 2. SiTrEx (Siamese Transformer for Exercise Evaluation)
+# ============================================
+
+class SiTrEx(nn.Module):
+    def __init__(self, num_layers=6, hidden_dim=384, num_heads=12, num_joints=17):
+        super().__init__()
+        # Shared transformer encoder for both streams
+        self.encoder = SharedTransformerEncoder(
+            num_layers=num_layers, 
+            hidden_dim=hidden_dim, 
+            num_heads=num_heads
+        )
+        
+        # DTW-based alignment module
+        self.dtw_aligner = DTWAligner()
+        
+        # Multi-head attention for joint importance
+        self.joint_attention = MultiHeadJointAttention(
+            hidden_dim=hidden_dim, 
+            num_heads=num_heads
+        )
+    
+    def forward(self, ref_pose, pat_pose):
+        # ref_pose: (B, T, J, 3) - reference sequence
+        # pat_pose: (B, T, J, 3) - patient sequence
+        
+        # Encode both sequences
+        ref_features = self.encoder(ref_pose)
+        pat_features = self.encoder(pat_pose)
+        
+        # Align sequences using DTW
+        aligned_ref, aligned_pat, dtw_distance = self.dtw_aligner(ref_features, pat_features)
+        
+        # Calculate global similarity score
+        global_score = torch.exp(-self.delta * dtw_distance)
+        
+        # Calculate joint-wise local scores
+        joint_weights = self.joint_attention(aligned_ref, aligned_pat)
+        local_scores = self.compute_local_scores(aligned_ref, aligned_pat, joint_weights)
+        
+        return {
+            'global_score': global_score,
+            'local_scores': local_scores,
+            'dtw_distance': dtw_distance
+        }
+
+# ============================================
+# 3. Transformer-CVAE (Conditional Variational Autoencoder)
+# ============================================
+
+class TransformerCVAE(nn.Module):
+    def __init__(self, encoder_layers=8, decoder_layers=10, latent_dim=256):
+        super().__init__()
+        
+        # Encoder: Encode motion to latent space
+        self.encoder = TransformerEncoder(
+            num_layers=encoder_layers,
+            hidden_dim=512,
+            num_heads=8
+        )
+        
+        # Latent space projections
+        self.mu_proj = nn.Linear(512, latent_dim)
+        self.logvar_proj = nn.Linear(512, latent_dim)
+        
+        # Conditional projection (gait subtype + patient features)
+        self.condition_proj = nn.Linear(128, latent_dim)
+        
+        # Decoder: Generate motion from latent + condition
+        self.decoder = TransformerDecoder(
+            num_layers=decoder_layers,
+            hidden_dim=512,
+            num_heads=8
+        )
+    
+    def forward(self, motion_seq, condition, generate_mode=False):
+        # motion_seq: (B, T, J*3)
+        # condition: (B, C) - gait subtype + patient features
+        
+        if not generate_mode:
+            # Training: Encode -> Sample -> Decode
+            encoded = self.encoder(motion_seq)
+            mu = self.mu_proj(encoded)
+            logvar = self.logvar_proj(encoded)
+            
+            # Reparameterization trick
+            z = self.reparameterize(mu, logvar)
+            
+            # Add condition
+            cond_proj = self.condition_proj(condition)
+            z_cond = z + cond_proj
+            
+            # Decode
+            reconstructed = self.decoder(z_cond)
+            
+            return reconstructed, mu, logvar
+        else:
+            # Generation: Sample from prior + condition
+            z = torch.randn(motion_seq.size(0), self.latent_dim).to(motion_seq.device)
+            cond_proj = self.condition_proj(condition)
+            z_cond = z + cond_proj
+            
+            generated = self.decoder(z_cond)
+            return generated

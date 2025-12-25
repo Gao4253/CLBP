@@ -1,0 +1,225 @@
+#!/usr/bin/env python
+"""
+Preprocessing pipeline for CLBP Dance Therapy Dataset
+Author: [Your Name]
+Date: [Date]
+"""
+
+import numpy as np
+import pandas as pd
+from scipy import signal
+from scipy.spatial.transform import Rotation as R
+import open3d as o3d
+from sklearn.preprocessing import StandardScaler
+import json
+
+class CLBPDatasetPreprocessor:
+    """Preprocessing pipeline for CLBP patient data"""
+    
+    def __init__(self, config_path='config/preprocess_config.json'):
+        with open(config_path, 'r') as f:
+            self.config = json.load(f)
+        
+        # Kinect V2 camera parameters
+        self.camera_matrix = np.array(self.config['camera_matrix'])
+        self.dist_coeffs = np.array(self.config['distortion_coeffs'])
+        
+    def load_kinect_data(self, rgb_path, depth_path, skeleton_path):
+        """Load Kinect V2 RGB-D and skeleton data"""
+        # Load RGB images
+        rgb_frames = self._load_video_frames(rgb_path)
+        
+        # Load depth maps
+        depth_frames = self._load_depth_frames(depth_path)
+        
+        # Load skeleton data (from Kinect SDK)
+        skeleton_data = self._load_skeleton_json(skeleton_path)
+        
+        return rgb_frames, depth_frames, skeleton_data
+    
+    def preprocess_skeleton(self, skeleton_3d, patient_height):
+        """Preprocess 3D skeleton data"""
+        # 1. Remove invalid frames (all zeros or NaN)
+        valid_mask = ~np.any(np.isnan(skeleton_3d), axis=(1, 2))
+        skeleton_3d = skeleton_3d[valid_mask]
+        
+        # 2. Scale normalization based on patient height
+        skeleton_normalized = self._height_normalization(skeleton_3d, patient_height)
+        
+        # 3. Convert to root-centered coordinates
+        skeleton_centered = self._root_centering(skeleton_normalized)
+        
+        # 4. Apply smoothing (Savitzky-Golay filter)
+        skeleton_smoothed = self._temporal_smoothing(skeleton_centered)
+        
+        # 5. Estimate missing joints using interpolation
+        skeleton_completed = self._interpolate_missing_joints(skeleton_smoothed)
+        
+        return skeleton_completed
+    
+    def extract_motion_features(self, skeleton_3d):
+        """Extract biomechanical features from skeleton"""
+        features = {}
+        
+        # Joint angles
+        features['joint_angles'] = self._calculate_joint_angles(skeleton_3d)
+        
+        # Velocities and accelerations
+        features['joint_velocities'] = self._calculate_velocities(skeleton_3d)
+        features['joint_accelerations'] = self._calculate_accelerations(skeleton_3d)
+        
+        # Biomechanical metrics
+        features['spine_curvature'] = self._calculate_spine_curvature(skeleton_3d)
+        features['pelvic_tilt'] = self._calculate_pelvic_tilt(skeleton_3d)
+        features['gait_symmetry'] = self._calculate_gait_symmetry(skeleton_3d)
+        
+        # CLBP-specific features
+        features['clbp_risk_scores'] = self._calculate_clbp_risk_scores(skeleton_3d)
+        
+        return features
+    
+    def preprocess_rgb_frames(self, rgb_frames):
+        """Preprocess RGB video frames"""
+        processed_frames = []
+        
+        for frame in rgb_frames:
+            # 1. Resize to model input size
+            frame_resized = cv2.resize(frame, (224, 224))
+            
+            # 2. Normalize pixel values
+            frame_normalized = frame_resized / 255.0
+            
+            # 3. Apply data augmentation (training only)
+            if self.config['augment']:
+                frame_aug = self._apply_augmentation(frame_normalized)
+            else:
+                frame_aug = frame_normalized
+            
+            # 4. Convert to tensor format
+            frame_tensor = torch.from_numpy(frame_aug).permute(2, 0, 1).float()
+            
+            processed_frames.append(frame_tensor)
+        
+        return torch.stack(processed_frames)
+    
+    def create_sequence_samples(self, skeleton_data, features, window_size=30, stride=15):
+        """Create overlapping sequences for training"""
+        sequences = []
+        labels = []
+        
+        total_frames = len(skeleton_data)
+        
+        for start_idx in range(0, total_frames - window_size, stride):
+            end_idx = start_idx + window_size
+            
+            # Extract skeleton sequence
+            skeleton_seq = skeleton_data[start_idx:end_idx]
+            
+            # Extract corresponding features
+            feature_seq = {k: v[start_idx:end_idx] for k, v in features.items()}
+            
+            # Create label (from therapist scoring)
+            label = self._get_sequence_label(start_idx, end_idx)
+            
+            sequences.append({
+                'skeleton': skeleton_seq,
+                'features': feature_seq
+            })
+            labels.append(label)
+        
+        return sequences, labels
+    
+    def prepare_dataset_splits(self, all_patients_data):
+        """Prepare train/val/test splits considering patient independence"""
+        patient_ids = list(all_patients_data.keys())
+        
+        # Stratified split by gait subtype
+        gait_subtypes = [data['subtype'] for data in all_patients_data.values()]
+        
+        from sklearn.model_selection import StratifiedShuffleSplit
+        sss = StratifiedShuffleSplit(n_splits=1, test_size=0.3, random_state=42)
+        
+        train_val_idx, test_idx = next(sss.split(patient_ids, gait_subtypes))
+        
+        # Further split train_val into train and validation
+        train_patients = [patient_ids[i] for i in train_val_idx[:int(0.7*len(train_val_idx))]]
+        val_patients = [patient_ids[i] for i in train_val_idx[int(0.7*len(train_val_idx)):]]
+        test_patients = [patient_ids[i] for i in test_idx]
+        
+        # Create splits
+        train_data = {pid: all_patients_data[pid] for pid in train_patients}
+        val_data = {pid: all_patients_data[pid] for pid in val_patients}
+        test_data = {pid: all_patients_data[pid] for pid in test_patients}
+        
+        return train_data, val_data, test_data
+    
+    def save_processed_data(self, output_dir, train_data, val_data, test_data):
+        """Save processed datasets"""
+        # Save as numpy arrays
+        np.save(f'{output_dir}/train_skeletons.npy', train_data['skeletons'])
+        np.save(f'{output_dir}/train_features.npy', train_data['features'])
+        np.save(f'{output_dir}/train_labels.npy', train_data['labels'])
+        
+        np.save(f'{output_dir}/val_skeletons.npy', val_data['skeletons'])
+        np.save(f'{output_dir}/val_features.npy', val_data['features'])
+        
+        np.save(f'{output_dir}/test_skeletons.npy', test_data['skeletons'])
+        np.save(f'{output_dir}/test_features.npy', test_data['features'])
+        
+        # Save metadata
+        metadata = {
+            'num_train_samples': len(train_data['labels']),
+            'num_val_samples': len(val_data['features']),
+            'num_test_samples': len(test_data['features']),
+            'feature_dimensions': train_data['features'][0].shape,
+            'joint_names': self.config['joint_names'],
+            'gait_subtype_distribution': self._calculate_subtype_distribution(train_data)
+        }
+        
+        with open(f'{output_dir}/metadata.json', 'w') as f:
+            json.dump(metadata, f, indent=2)
+        
+        print(f"Data saved to {output_dir}")
+        print(f"Train: {metadata['num_train_samples']} samples")
+        print(f"Val: {metadata['num_val_samples']} samples")
+        print(f"Test: {metadata['num_test_samples']} samples")
+
+# Example usage
+if __name__ == "__main__":
+    # Initialize preprocessor
+    preprocessor = CLBPDatasetPreprocessor()
+    
+    # Load and process all patient data
+    all_patient_data = {}
+    
+    for patient_id in patient_ids:
+        print(f"Processing patient {patient_id}")
+        
+        # Load raw data
+        rgb, depth, skeleton = preprocessor.load_kinect_data(
+            f'data/raw/{patient_id}_rgb.mp4',
+            f'data/raw/{patient_id}_depth.npy',
+            f'data/raw/{patient_id}_skeleton.json'
+        )
+        
+        # Preprocess skeleton
+        skeleton_processed = preprocessor.preprocess_skeleton(skeleton, patient_height=1.65)
+        
+        # Extract features
+        features = preprocessor.extract_motion_features(skeleton_processed)
+        
+        # Store processed data
+        all_patient_data[patient_id] = {
+            'skeleton': skeleton_processed,
+            'features': features,
+            'subtype': gait_subtypes[patient_id],  # From clinical assessment
+            'therapist_scores': therapist_scores[patient_id]  # Action quality ratings
+        }
+    
+    # Create dataset splits
+    train_data, val_data, test_data = preprocessor.prepare_dataset_splits(all_patient_data)
+    
+    # Save processed data
+    preprocessor.save_processed_data('data/processed/', train_data, val_data, test_data)
+    
+    print("Preprocessing completed successfully!")
